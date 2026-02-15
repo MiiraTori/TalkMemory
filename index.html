@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>長押しで話す → Gemini（会話＋評価を加算）</title>
+<style>
+  body { font-family:-apple-system,system-ui,sans-serif; margin:0; background:#f7f7f7; }
+  .wrap { max-width:900px; margin:0 auto; padding:16px; }
+  .card { background:#fff; border-radius:14px; padding:14px; box-shadow:0 4px 18px rgba(0,0,0,.06); margin:12px 0; }
+  h1{ font-size:18px; margin:8px 0 12px; }
+  h2{ font-size:15px; margin:10px 0 8px; }
+  button { padding:14px 16px; border:0; border-radius:14px; background:#111; color:#fff; font-size:18px; width:100%; }
+  button:disabled { opacity:.5; }
+  input, textarea { width:100%; padding:10px; border:1px solid #ddd; border-radius:12px; font-size:14px; }
+  textarea { min-height:110px; }
+  .ok{ color:#0a7; }
+  .ng{ color:#c33; }
+  .muted{ opacity:.7; }
+  .mono{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; background:#fafafa; border:1px solid #eee; padding:10px; border-radius:12px; overflow:auto; }
+  .row{ display:flex; gap:10px; flex-wrap:wrap; }
+  .half{ width:calc(50% - 5px); }
+  .grid{ display:grid; grid-template-columns:1fr; gap:10px; }
+  @media(min-width:860px){ .grid{ grid-template-columns:1fr 1fr; } }
+  .pill{ display:inline-block; padding:6px 10px; border-radius:999px; background:#efefef; font-size:12px; }
+  .pictureBox{
+    height:220px; border-radius:12px; background:#f2f2f2;
+    display:flex; align-items:center; justify-content:center;
+    border:1px solid #eee;
+  }
+</style>
+</head>
+
+<body>
+<div class="wrap">
+  <h1>えをみておはなし（固定絵）｜長押し → 会話＋評価（加算）</h1>
+
+  <!-- 固定絵 -->
+  <div class="card">
+    <div class="row" style="align-items:center; justify-content:space-between;">
+      <div>
+        <span class="pill">絵（固定）</span>
+        <span class="pill" id="picPill" style="margin-left:6px;">picture_id: pic_01</span>
+      </div>
+      <div class="muted" style="font-size:12px;">※画像UIは後で差し替えOK</div>
+    </div>
+    <div class="pictureBox" style="margin-top:10px;">
+      <span class="muted">ここに固定画像（後でimgタグに差し替え）</span>
+    </div>
+  </div>
+
+  <!-- 操作 -->
+  <div class="card">
+    <label>Gemini APIキー（試作用）</label>
+    <input id="apiKey" placeholder="AIza..." autocomplete="off" />
+
+    <div style="height:10px"></div>
+
+    <button id="btnHold" aria-label="長押しして話す">
+      🎤 長押しして話す（離すと送信）
+    </button>
+
+    <div style="height:10px"></div>
+
+    <div class="row">
+      <button id="btnClearKey" class="half" style="background:#e9e9e9;color:#111;">キー消去</button>
+      <button id="btnTestMic" class="half" style="background:#e9e9e9;color:#111;">マイク再確認</button>
+    </div>
+
+    <div class="row">
+      <button id="btnResetScore" class="half" style="background:#ffe9e9;color:#111;">スコア初期化</button>
+      <button id="btnResetAll" class="half" style="background:#fff1d6;color:#111;">全部初期化</button>
+    </div>
+
+    <p id="status" style="margin:10px 0 0;"></p>
+    <audio id="audio" controls hidden style="width:100%"></audio>
+  </div>
+
+  <!-- 表示 -->
+  <div class="card">
+    <div class="grid">
+      <div>
+        <h2>会話（表示用）</h2>
+        <textarea id="reply" readonly placeholder="ここに返答・次の質問・要約が出ます"></textarea>
+
+        <h2 style="margin-top:12px;">ヒント（必要時のみ）</h2>
+        <textarea id="hintUI" readonly placeholder="ここにヒントが出ます（良ければ空）"></textarea>
+      </div>
+
+      <div>
+        <h2>評価（今回 / 累計）</h2>
+        <textarea id="scoreUI" readonly placeholder="ここに点数が出ます"></textarea>
+
+        <h2 style="margin-top:12px;">JSON（生）</h2>
+        <textarea id="json" readonly placeholder="ここにJSONが出ます"></textarea>
+      </div>
+    </div>
+
+    <div class="mono" id="debug" style="margin-top:10px"></div>
+    <div class="mono" style="margin-top:10px">
+      <div class="muted">
+        ・最初の長押しでマイク許可が出ることがあります（以後は出ません）<br>
+        ・評価は医療診断ではなく、会話を促すゲーム用フィードバックです<br>
+        ・スコアは話すたびに加算され、sessionStorageに保存されます（同じタブ内）
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { GoogleGenAI } from "https://cdn.jsdelivr.net/npm/@google/genai@1.41.0/+esm";
+
+const $ = (id) => document.getElementById(id);
+
+// ---- 固定設定 ----
+const PICTURE_ID = "pic_01";
+$("picPill").textContent = `picture_id: ${PICTURE_ID}`;
+
+// ---- storage keys ----
+const KEY_API = "gemini_key_v1";
+const KEY_SCORE = "eom_score_state_v1";
+
+// ---- API key ----
+$("apiKey").value = sessionStorage.getItem(KEY_API) || "";
+$("apiKey").addEventListener("input", e => sessionStorage.setItem(KEY_API, e.target.value));
+$("btnClearKey").addEventListener("click", () => {
+  sessionStorage.removeItem(KEY_API);
+  $("apiKey").value = "";
+  setStatus("キーを消しました", "muted");
+});
+
+function requireKey(){
+  const k = (sessionStorage.getItem(KEY_API) || "").trim();
+  if(!k) throw new Error("APIキー未入力");
+  return k;
+}
+
+// ---- score state (累計) ----
+const defaultScoreState = () => ({
+  picture_id: PICTURE_ID,
+  turns: 0,
+  total_sum: 0,  // total(0-14)の累計
+  sums: {        // 各項目(0-2)の累計
+    describe: 0,
+    place_time: 0,
+    emotion: 0,
+    detail: 0,
+    coherence: 0,
+    story: 0,
+    fluency: 0
+  },
+  last_hint: ""
+});
+
+function loadScoreState(){
+  try{
+    const s = JSON.parse(sessionStorage.getItem(KEY_SCORE) || "null");
+    if(!s) return defaultScoreState();
+    // picture_idが違うならリセット（固定絵を変えた時に混ざらないように）
+    if(s.picture_id !== PICTURE_ID) return defaultScoreState();
+    return { ...defaultScoreState(), ...s, sums: { ...defaultScoreState().sums, ...(s.sums || {}) } };
+  }catch{
+    return defaultScoreState();
+  }
+}
+
+function saveScoreState(){
+  sessionStorage.setItem(KEY_SCORE, JSON.stringify(scoreState));
+}
+
+let scoreState = loadScoreState();
+
+// ---- UI helpers ----
+const statusEl = $("status");
+function setStatus(msg, type){
+  if(type === "ok") statusEl.innerHTML = `<span class="ok">${msg}</span>`;
+  else if(type === "ng") statusEl.innerHTML = `<span class="ng">${msg}</span>`;
+  else statusEl.innerHTML = `<span class="muted">${msg}</span>`;
+}
+
+function renderScoreUI(lastEval=null){
+  // lastEval: {scores,total,hint} の今回分
+  const turns = scoreState.turns;
+  const totalSum = scoreState.total_sum;
+  const avgTotal = turns ? (totalSum / turns) : 0;
+
+  const s = scoreState.sums;
+  const avg = (v) => turns ? (v / turns) : 0;
+
+  let head = `【累計】ターン: ${turns}\n累計合計: ${totalSum} / ${turns*14}\n平均: ${avgTotal.toFixed(2)} / 14\n\n`;
+  head += `describe（みえたもの）: ${s.describe}  平均 ${avg(s.describe).toFixed(2)}\n`;
+  head += `place_time（いつ/どこ）: ${s.place_time}  平均 ${avg(s.place_time).toFixed(2)}\n`;
+  head += `emotion（きもち）: ${s.emotion}  平均 ${avg(s.emotion).toFixed(2)}\n`;
+  head += `detail（具体性）: ${s.detail}  平均 ${avg(s.detail).toFixed(2)}\n`;
+  head += `coherence（一貫性）: ${s.coherence}  平均 ${avg(s.coherence).toFixed(2)}\n`;
+  head += `story（つづき/想像）: ${s.story}  平均 ${avg(s.story).toFixed(2)}\n`;
+  head += `fluency（話しやすさ）: ${s.fluency}  平均 ${avg(s.fluency).toFixed(2)}\n`;
+
+  let tail = "";
+  if(lastEval){
+    const t = lastEval.total;
+    const x = lastEval.scores;
+    tail += `\n---\n【今回】\n合計: ${t} / 14\n`;
+    tail += `describe: ${x.describe}/2, place_time: ${x.place_time}/2, emotion: ${x.emotion}/2\n`;
+    tail += `detail: ${x.detail}/2, coherence: ${x.coherence}/2, story: ${x.story}/2, fluency: ${x.fluency}/2\n`;
+  }
+  $("scoreUI").value = head + tail;
+}
+
+function resetUI(){
+  $("json").value = "";
+  $("reply").value = "";
+  $("hintUI").value = "";
+  $("audio").hidden = true;
+  $("debug").textContent = "";
+  // scoreUIは消さず、累計表示を保持
+}
+
+// 初期描画
+renderScoreUI(null);
+
+// ---- mic ----
+async function ensureMic(){
+  if(!navigator.mediaDevices?.getUserMedia){
+    throw new Error("このブラウザはマイク入力に未対応です");
+  }
+  const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+  s.getTracks().forEach(t => t.stop());
+}
+
+$("btnTestMic").addEventListener("click", async () => {
+  try{
+    await ensureMic();
+    setStatus("マイクOK", "ok");
+  }catch(e){
+    setStatus(`マイクNG: ${e.message || e}`, "ng");
+  }
+});
+
+// ---- recording ----
+function pickMime(){
+  const list = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/wav"];
+  for(const t of list){
+    if(window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
+  }
+  return "";
+}
+
+async function blobToBase64(blob){
+  const ab = await blob.arrayBuffer();
+  let binary = "";
+  const bytes = new Uint8Array(ab);
+  for (let i=0;i<bytes.length;i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+// ---- schema (評価を同じJSONに混ぜる) ----
+const schemaEval = {
+  type:"object",
+  properties:{
+    reply:{type:"string"},
+    next_question:{type:"string"},
+    summary:{type:"string"},
+    scores:{
+      type:"object",
+      properties:{
+        describe:{type:"integer"},
+        place_time:{type:"integer"},
+        emotion:{type:"integer"},
+        detail:{type:"integer"},
+        coherence:{type:"integer"},
+        story:{type:"integer"},
+        fluency:{type:"integer"}
+      },
+      required:["describe","place_time","emotion","detail","coherence","story","fluency"]
+    },
+    total:{type:"integer"},
+    hint:{type:"string"}
+  },
+  required:["reply","next_question","summary","scores","total","hint"]
+};
+
+function buildInstruction(){
+  // “診断”ではなく、会話促進の“ゲーム用フィードバック”
+  return `
+あなたは高齢者向けの会話相棒です。テストや採点の雰囲気は出しません。否定しない。
+reply は短くやさしく（1〜2文）。next_question は短く1文。summary は短く1〜2文。
+
+加えて「会話を続けるためのゲーム用フィードバック」として、次の7項目を0〜2点で採点してください（0=ほぼ無い/不明、1=少しある、2=しっかりある）。
+- describe: みえたもの（人/物/色など）
+- place_time: いつ/どこ（時間・場所の手がかり）
+- emotion: きもち（うれしい/びっくり等）
+- detail: 具体性（細部がある）
+- coherence: 一貫性（話が破綻しにくい）
+- story: つづき/想像（その後どうなる等）
+- fluency: 話しやすさ（途切れにくさ・言い切り）
+
+total は7項目合計（0〜14）。
+hint は「必要なときだけ」1つ（短く、具体的に）。良好なら空文字 ""。
+必要判定の目安: totalが8未満ならhintを出す。8以上ならhintは ""。
+
+出力は必ずJSONのみ（スキーマ厳守）。
+`.trim();
+}
+
+// ---- state for long-press ----
+let rec = null;
+let chunks = [];
+let recordedBlob = null;
+let recordedMime = "";
+let stream = null;
+let holding = false;
+let sending = false;
+
+const btnHold = $("btnHold");
+
+async function startHold(){
+  if (sending) return;
+  holding = true;
+
+  resetUI();
+  setStatus("マイク準備中…", "muted");
+
+  // 長押しの中で許可を取る（体感ワン操作）
+  await ensureMic();
+
+  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recordedMime = pickMime();
+  try {
+    rec = recordedMime ? new MediaRecorder(stream, { mimeType: recordedMime }) : new MediaRecorder(stream);
+  } catch {
+    rec = new MediaRecorder(stream);
+    recordedMime = rec.mimeType || recordedMime;
+  }
+
+  chunks = [];
+  recordedBlob = null;
+
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  rec.onstop = async () => {
+    try{
+      stream?.getTracks().forEach(t => t.stop());
+      recordedBlob = new Blob(chunks, { type: recordedMime || "audio/webm" });
+
+      $("audio").src = URL.createObjectURL(recordedBlob);
+      $("audio").hidden = false;
+
+      await sendToGemini(recordedBlob, recordedMime || recordedBlob.type);
+    } catch(e){
+      setStatus(`録音停止後エラー: ${e.message || e}`, "ng");
+      sending = false;
+      btnHold.disabled = false;
+    }
+  };
+
+  rec.start();
+  setStatus("録音中…（離すと送信）", "ok");
+  btnHold.textContent = "⏹ 離すと送信";
+}
+
+function stopHold(){
+  if (!holding) return;
+  holding = false;
+  if (!rec) return;
+  try{ rec.stop(); } catch {}
+}
+
+async function sendToGemini(audioBlob, mimeType){
+  try{
+    sending = true;
+    btnHold.disabled = true;
+    setStatus("Geminiへ送信中…", "muted");
+
+    const ai = new GoogleGenAI({ apiKey: requireKey() });
+    const b64 = await blobToBase64(audioBlob);
+
+    // 固定絵なので picture_id を毎回渡す（会話側の条件に使える）
+    const payloadText = `
+picture_id: ${PICTURE_ID}
+user_audio: (inlineData)
+`.trim();
+
+    const resp = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: [{
+        role: "user",
+        parts: [
+          { text: buildInstruction() + "\n\n" + payloadText + "\n音声を聞いて、返答/次の質問/要約/評価を出してください。" },
+          { inlineData: { data: b64, mimeType: mimeType || "audio/webm" } }
+        ]
+      }],
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: schemaEval
+      }
+    });
+
+    const raw = (resp.text || "").trim();
+    $("json").value = raw;
+
+    const j = JSON.parse(raw);
+
+    // 会話表示
+    $("reply").value =
+`返答: ${j.reply}
+
+次の質問: ${j.next_question}
+
+要約: ${j.summary}`;
+
+    // ヒント
+    $("hintUI").value = (j.hint || "").trim();
+
+    // ---- ここが「喋ると加算」 ----
+    // 受け取った点を累計に加算して保存
+    const sc = j.scores;
+    scoreState.turns += 1;
+    scoreState.total_sum += Number(j.total || 0);
+
+    for(const k of Object.keys(scoreState.sums)){
+      scoreState.sums[k] += Number(sc?.[k] ?? 0);
+    }
+    scoreState.last_hint = (j.hint || "").trim();
+    saveScoreState();
+
+    // 表示更新（今回分も併記）
+    renderScoreUI({ scores: sc, total: j.total, hint: j.hint });
+
+    setStatus("受信成功（スコア加算しました）", "ok");
+  } catch(e){
+    setStatus(`エラー: ${e.message || e}`, "ng");
+  } finally {
+    sending = false;
+    btnHold.disabled = false;
+    btnHold.textContent = "🎤 長押しして話す（離すと送信）";
+  }
+}
+
+// ---- reset buttons ----
+$("btnResetScore").addEventListener("click", () => {
+  scoreState = defaultScoreState();
+  saveScoreState();
+  renderScoreUI(null);
+  setStatus("スコアを初期化しました", "muted");
+});
+
+$("btnResetAll").addEventListener("click", () => {
+  sessionStorage.removeItem(KEY_SCORE);
+  scoreState = defaultScoreState();
+  saveScoreState();
+  renderScoreUI(null);
+
+  $("json").value = "";
+  $("reply").value = "";
+  $("hintUI").value = "";
+  $("audio").hidden = true;
+
+  setStatus("全部初期化しました", "muted");
+});
+
+// ---- long press handlers ----
+btnHold.addEventListener("contextmenu", (e) => e.preventDefault());
+
+btnHold.addEventListener("pointerdown", async (e) => {
+  e.preventDefault();
+  if (holding || sending) return;
+  try{
+    await startHold();
+  } catch(err){
+    setStatus(`開始エラー: ${err.message || err}`, "ng");
+    holding = false;
+    btnHold.textContent = "🎤 長押しして話す（離すと送信）";
+  }
+});
+
+btnHold.addEventListener("pointerup", (e) => { e.preventDefault(); stopHold(); });
+btnHold.addEventListener("pointercancel", (e) => { e.preventDefault(); stopHold(); });
+
+</script>
+</body>
+</html>
